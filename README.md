@@ -1,76 +1,143 @@
 # Codex Login Manager
 
-A standalone Rust TUI for managing Codex-compatible ChatGPT OAuth profiles outside the main Codex login flow.
+<div align="center">
+  <p><strong>A keyboard-first Rust TUI for managing multiple Codex-compatible ChatGPT OAuth profiles.</strong></p>
+  <p>Stop copying <code>auth.json</code> by hand. Add accounts in the browser, switch them from the terminal, and launch <code>codex</code> on the selected profile.</p>
+</div>
 
-## What It Does
+> Unofficial utility for people who keep separate work, personal, or test Codex accounts.
 
-- stores multiple Codex-compatible ChatGPT OAuth profiles under your `CODEX_HOME`
-- lets you switch the active Codex account from a TUI
-- keeps stored profile `auth.json` files compatible with Codex
-- fetches quota details for the selected profile
+## Why It Exists
 
-## Hotkeys
+Codex normally reads a single live `CODEX_HOME/auth.json`.
+If you switch between multiple accounts, manual file swapping is slow, repetitive, and easy to break.
 
-- `j` / `k` - move selection
-- `a` - start add-account login flow
-- `Enter` / `u` - switch to the selected account
-- `l` - switch to the selected account and launch `codex`
-- `Q` - refresh quota for the selected account
-- `d` - open remove confirmation for the selected account
-- `Esc` - cancel the active modal
-- `q` - quit
+Codex Login Manager keeps named profiles under `CODEX_HOME/external-login-manager/`, lets you switch the active profile atomically, and gives you a fast terminal workflow for login, launch, deletion, and quota checks.
+
+## Highlights
+
+- Multi-profile account storage inside your existing `CODEX_HOME`
+- Browser-based OAuth flow with localhost callback handling
+- Atomic replacement of the live `CODEX_HOME/auth.json`
+- Built-in quota panel for the selected profile
+- Slash-command menu with autocomplete for common actions
+- Headless profile switching from the CLI
+- Optional `codex` launch after switching
+
+## Typical Flow
+
+1. Start `clm`.
+2. Press `a` or run `/add`.
+3. Finish login in your browser.
+4. Select a profile and press `Enter` or `u` to make it active.
+5. Press `l` or run `/launch` to jump straight into Codex.
+6. Use `Q` or `/quota` when you want a fresh quota snapshot.
+
+## Quick Start
+
+### Requirements
+
+- Rust toolchain
+- A working browser for OAuth login
+- `codex` on your `PATH` if you want launch integration
+
+### Run From Source
+
+```bash
+cargo run --release
+```
+
+### Install The Binary
+
+```bash
+cargo install --path .
+clm
+```
+
+### Choose A Different Codex Home
+
+If `CODEX_HOME` is not set, the app defaults to `~/.codex`.
+
+```bash
+clm --codex-home /path/to/.codex
+```
+
+## Headless Usage
+
+Switch without opening the TUI:
+
+```bash
+clm --switch work
+```
+
+Switch and immediately launch Codex:
+
+```bash
+clm --switch work --launch
+```
+
+## Controls
+
+| Action | Key | Slash command |
+| --- | --- | --- |
+| Move selection | `j` / `k` | - |
+| Add profile | `a` | `/add` |
+| Switch selected profile | `Enter` / `u` | - |
+| Launch selected profile | `l` | `/launch` |
+| Launch next profile | - | `/launch-next` |
+| Refresh quota | `Q` | `/quota` |
+| Delete selected profile | `d` | `/delete` |
+| Retry last operation | - | `/retry` |
+| Show help | - | `/help` |
+| Cancel modal or login | `Esc` | - |
+| Quit | `q` | `/quit` |
 
 ## Storage Layout
 
-Profiles are stored under:
+All managed profiles live under:
 
 ```text
-<CODEX_HOME>/external-login-manager/
-  registry.json
-  profiles/
-    <profile-id>/
-      auth.json
-      meta.json
+<CODEX_HOME>/
+  auth.json
+  external-login-manager/
+    registry.json
+    profiles/
+      <profile-id>/
+        auth.json
+        meta.json
 ```
 
-- `registry.json` stores the profile index and the manager's active profile marker
-- `profiles/<profile-id>/auth.json` stores the Codex-compatible auth payload
-- `profiles/<profile-id>/meta.json` stores display metadata such as email, plan, and timestamps
+- `auth.json` at the root of `CODEX_HOME` remains the live file Codex uses.
+- `external-login-manager/registry.json` stores the profile index and active marker.
+- Each profile keeps its own `auth.json` and `meta.json` under `profiles/<profile-id>/`.
 
-## Login Flow
-
-- the add-account flow starts from inside the TUI
-- the app opens a browser-oriented OAuth flow and waits for the localhost callback
-- on success, the new profile is stored under `profiles/<profile-id>/`
-- on cancel or failure, the TUI returns to the main account list
-
-## Switching Behavior
+## Safety Model
 
 When you switch accounts, the app:
 
-1. reads the selected stored profile `auth.json`
-2. writes a temp file in `CODEX_HOME`
-3. renames it into `CODEX_HOME/auth.json`
-4. updates `registry.json.active_profile` only after the replacement succeeds
+1. Reads the stored profile `auth.json`.
+2. Writes a temporary file inside `CODEX_HOME`.
+3. Renames it into `CODEX_HOME/auth.json`.
+4. Updates `registry.json.active_profile` only after the replacement succeeds.
 
-That means the live Codex auth file is replaced atomically, and the active marker only changes after a successful switch.
+That keeps the live auth file swap atomic and avoids marking a profile active before the file replacement is done.
 
-## Warning
+## Notes
 
-Do not switch accounts while another long-running Codex session is actively using `CODEX_HOME/auth.json`. Wait for the other session to finish first.
+- Do not switch accounts while another long-running Codex session is actively using `CODEX_HOME/auth.json`.
+- The login flow opens a browser and waits for a localhost callback.
+- Quota fetching depends on the current backend API response shape.
+- `--launch` requires the `codex` executable to be installed and available on `PATH`.
 
-## CLI Flags
+## Advanced Configuration
 
-- `--switch <profile-id>` — switch to a profile by ID without opening the TUI
-- `--launch` — after switching, launch `codex` (requires `--switch`)
-- `--codex-home <path>` — override the default `CODEX_HOME` path
+These environment variables are useful for testing or non-default environments:
 
-Examples:
+- `CODEX_HOME`
+- `CODEX_LOGIN_MANAGER_QUOTA_BASE_URL`
+- `CODEX_LOGIN_MANAGER_AUTH_BASE_URL`
+- `CODEX_LOGIN_MANAGER_CLIENT_ID`
 
-```sh
-# switch to a profile headlessly
-clm --switch work
+## Disclaimer
 
-# switch and launch codex in one step
-clm --switch work --launch
-```
+This is an unofficial tool and is not affiliated with OpenAI.
