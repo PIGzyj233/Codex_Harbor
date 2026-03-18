@@ -297,7 +297,7 @@ impl App {
                 self.state.status_message = Some("Finish login in your browser".to_string());
             }
             AppEvent::LoginSucceeded { profile_id } => {
-                self.pending_login_cancel = None;
+                self.clear_login_background_state();
                 if let Some(codex_home) = self.codex_home.as_deref() {
                     if let Ok(registry) = ProfileRegistry::load(codex_home) {
                         self.state.registry = registry;
@@ -308,7 +308,7 @@ impl App {
                 self.state.status_message = Some(format!("Added profile {profile_id}"));
             }
             AppEvent::LoginFailed { message } => {
-                self.pending_login_cancel = None;
+                self.clear_login_background_state();
                 self.state.mode = AppMode::Login(LoginState::Failed {
                     message: message.clone(),
                 });
@@ -345,8 +345,14 @@ impl App {
         if let Some(cancel_handle) = self.pending_login_cancel.take() {
             cancel_handle.cancel();
         }
+        self.event_rx = None;
         self.state.mode = AppMode::Main;
         self.state.status_message = Some("Login canceled".to_string());
+    }
+
+    fn clear_login_background_state(&mut self) {
+        self.pending_login_cancel = None;
+        self.event_rx = None;
     }
 
     fn switch_selected_profile(&mut self) -> Result<()> {
@@ -547,10 +553,20 @@ impl App {
             return Ok(());
         };
         let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        self.event_rx = Some(rx);
+        if !disconnected {
+            self.event_rx = Some(rx);
+        }
         for event in events {
             self.handle_event(event)?;
         }
@@ -731,5 +747,50 @@ mod tests {
         app.handle_key_event(key(KeyCode::Backspace)).unwrap();
         assert!(matches!(app.state.mode, AppMode::CommandMenu { .. }));
         assert_eq!(app.state.input_buffer, "/he");
+    }
+
+    #[test]
+    fn login_success_clears_background_receiver() {
+        let mut app = App::new(AppState::default());
+        app.event_rx = Some(closed_receiver());
+
+        app.handle_event(AppEvent::LoginSucceeded {
+            profile_id: "personal".to_string(),
+        })
+        .unwrap();
+
+        assert!(app.event_rx.is_none());
+    }
+
+    #[test]
+    fn login_failure_clears_background_receiver() {
+        let mut app = App::new(AppState::default());
+        app.event_rx = Some(closed_receiver());
+
+        app.handle_event(AppEvent::LoginFailed {
+            message: "boom".to_string(),
+        })
+        .unwrap();
+
+        assert!(app.event_rx.is_none());
+    }
+
+    #[test]
+    fn cancel_login_clears_background_receiver() {
+        let mut app = App::new(AppState::default());
+        app.state.mode = AppMode::Login(LoginState::WaitingForBrowser {
+            auth_url: "https://auth.example.com".to_string(),
+        });
+        app.event_rx = Some(closed_receiver());
+
+        app.cancel_login();
+
+        assert!(app.event_rx.is_none());
+        assert!(matches!(app.state.mode, AppMode::Main));
+    }
+
+    fn closed_receiver() -> mpsc::Receiver<AppEvent> {
+        let (_tx, rx) = mpsc::channel();
+        rx
     }
 }
