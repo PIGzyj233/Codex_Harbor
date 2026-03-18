@@ -3,6 +3,9 @@
 <div align="center">
   <p><strong>A keyboard-first Rust TUI for managing multiple Codex-compatible ChatGPT OAuth profiles.</strong></p>
   <p>Stop copying <code>auth.json</code> by hand. Add accounts in the browser, switch them from the terminal, and launch <code>codex</code> on the selected profile.</p>
+  <p>
+    <img src="docs/img/quoat.png" alt="Codex Login Manager TUI showing account selection, profile details, and quota panels" width="960" />
+  </p>
 </div>
 
 > Unofficial utility for people who keep separate work, personal, or test Codex accounts.
@@ -27,11 +30,11 @@ Codex Login Manager keeps named profiles under `CODEX_HOME/external-login-manage
 ## Typical Flow
 
 1. Start `clm`.
-2. Press `a` or run `/add`.
+2. Type `/` to open the command menu, then run `/add`.
 3. Finish login in your browser.
-4. Select a profile and press `Enter` or `u` to make it active.
-5. Press `l` or run `/launch` to jump straight into Codex.
-6. Use `Q` or `/quota` when you want a fresh quota snapshot.
+4. Use `↑` / `↓` to select a profile and press `Enter` to make it active.
+5. Type `/launch` to jump straight into Codex.
+6. Type `/quota` when you want a fresh quota snapshot.
 
 ## Quick Start
 
@@ -78,19 +81,30 @@ clm --switch work --launch
 
 ## Controls
 
-| Action | Key | Slash command |
+The current TUI is command-driven: use the bottom input bar plus a slash-command menu instead of single-letter hotkeys.
+
+| Context | Control | What it does |
 | --- | --- | --- |
-| Move selection | `j` / `k` | - |
-| Add profile | `a` | `/add` |
-| Switch selected profile | `Enter` / `u` | - |
-| Launch selected profile | `l` | `/launch` |
-| Launch next profile | - | `/launch-next` |
-| Refresh quota | `Q` | `/quota` |
-| Delete selected profile | `d` | `/delete` |
-| Retry last operation | - | `/retry` |
-| Show help | - | `/help` |
-| Cancel modal or login | `Esc` | - |
-| Quit | `q` | `/quit` |
+| Main list | `↑` / `↓` | Move the account selection |
+| Main list | `Enter` | Switch to the selected profile |
+| Anywhere | `/` | Open the slash-command menu |
+| Command menu | `↑` / `↓` | Move through matching commands |
+| Command menu | `Enter` | Run the highlighted command |
+| Command input | `Tab` | Autocomplete when there is a unique slash-command match |
+| Command input | `Backspace` | Edit the current command filter |
+| Command input | `←` / `→` | Move the text cursor inside the input |
+| Modal or command menu | `Esc` | Close the modal, clear input, or cancel login |
+
+Available slash commands:
+
+- `/add`
+- `/delete`
+- `/launch`
+- `/launch-next`
+- `/quota`
+- `/retry`
+- `/help`
+- `/quit`
 
 ## Storage Layout
 
