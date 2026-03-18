@@ -1,5 +1,5 @@
-use crate::usage::QuotaSnapshot;
 use crate::accounts::{ProfileRecord, ProfileRegistry};
+use crate::usage::QuotaSnapshot;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppMode {
@@ -28,10 +28,12 @@ pub struct AppState {
     pub selected_index: usize,
     pub mode: AppMode,
     pub quota_snapshot: Option<QuotaSnapshot>,
+    pub quota_loading: bool,
     pub quota_error: Option<String>,
     pub status_message: Option<String>,
     pub input_buffer: String,
     pub input_cursor: usize,
+    pub animation_tick: usize,
 }
 
 impl Default for AppState {
@@ -41,10 +43,12 @@ impl Default for AppState {
             selected_index: 0,
             mode: AppMode::Main,
             quota_snapshot: None,
+            quota_loading: false,
             quota_error: None,
             status_message: None,
             input_buffer: String::new(),
             input_cursor: 0,
+            animation_tick: 0,
         }
     }
 }
@@ -54,7 +58,12 @@ impl AppState {
         let selected_index = registry
             .active_profile
             .as_deref()
-            .and_then(|active| registry.profiles.iter().position(|profile| profile.id == active))
+            .and_then(|active| {
+                registry
+                    .profiles
+                    .iter()
+                    .position(|profile| profile.id == active)
+            })
             .unwrap_or(0);
 
         Self {
@@ -62,10 +71,12 @@ impl AppState {
             selected_index,
             mode: AppMode::Main,
             quota_snapshot: None,
+            quota_loading: false,
             quota_error: None,
             status_message: None,
             input_buffer: String::new(),
             input_cursor: 0,
+            animation_tick: 0,
         }
     }
 
@@ -163,5 +174,9 @@ impl AppState {
                 .map(|(i, _)| self.input_cursor + i)
                 .unwrap_or(self.input_buffer.len());
         }
+    }
+
+    pub fn advance_animation(&mut self) {
+        self.animation_tick = self.animation_tick.wrapping_add(1);
     }
 }

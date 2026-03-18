@@ -7,6 +7,7 @@ use crate::app::state::AppState;
 const BAR_SEGMENTS: usize = 20;
 const BAR_FILLED: &str = "█";
 const BAR_EMPTY: &str = "░";
+const LOADING_FRAMES: [&str; 4] = ["Loading   ", "Loading.  ", "Loading.. ", "Loading..."];
 
 /// Format window_seconds into a human-readable label like "5h" or "Week".
 fn window_label(seconds: Option<i32>) -> &'static str {
@@ -68,27 +69,33 @@ fn render_bar_line(label: &str, used_percent: f64) -> Line<'static> {
         Span::styled(format!("  {label:<5}"), Style::default()),
         Span::raw("["),
         Span::styled(BAR_FILLED.repeat(filled), Style::default().fg(color)),
-        Span::styled(BAR_EMPTY.repeat(empty), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            BAR_EMPTY.repeat(empty),
+            Style::default().fg(Color::DarkGray),
+        ),
         Span::raw("] "),
         Span::styled(format!("{remaining:.0}%"), Style::default().fg(color)),
     ])
 }
 
+fn loading_text(tick: usize) -> &'static str {
+    LOADING_FRAMES[(tick / 6) % LOADING_FRAMES.len()]
+}
+
 pub fn quota_panel_widget(state: &AppState) -> Paragraph<'static> {
     let title = match &state.quota_snapshot {
-        Some(snap) => format!(
-            "Quota ({})",
-            snap.plan_type.as_deref().unwrap_or("unknown")
-        ),
+        Some(snap) => format!("Quota ({})", snap.plan_type.as_deref().unwrap_or("unknown")),
         None => "Quota".to_string(),
     };
 
-    if let Some(message) = state.quota_error.as_deref() {
-        return Paragraph::new(format!("Quota unavailable\n{message}"))
-            .block(Block::default().borders(Borders::ALL).title(title));
+    if !state.quota_loading {
+        if let Some(message) = state.quota_error.as_deref() {
+            return Paragraph::new(format!("Quota unavailable\n{message}"))
+                .block(Block::default().borders(Borders::ALL).title(title));
+        }
     }
 
-    let lines: Vec<Line> = match &state.quota_snapshot {
+    let mut lines: Vec<Line> = match &state.quota_snapshot {
         Some(snapshot) => {
             let mut lines: Vec<Line> = Vec::new();
 
@@ -127,8 +134,29 @@ pub fn quota_panel_widget(state: &AppState) -> Paragraph<'static> {
 
             lines
         }
-        None => vec![Line::from("  Press /quota to load")],
+        None => Vec::new(),
     };
+
+    if state.quota_loading {
+        lines.splice(
+            0..0,
+            [
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        loading_text(state.animation_tick),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                ]),
+                Line::from("  Fetching latest usage..."),
+                Line::from(""),
+            ],
+        );
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from("  Press /quota to load"));
+    }
 
     Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title))
 }
@@ -182,6 +210,17 @@ mod tests {
     fn format_reset_hours_and_mins() {
         let future = chrono::Utc::now().timestamp() + 7500; // 2h 5m
         let result = format_reset_relative(future);
-        assert!(result.starts_with("2h"), "expected 2h prefix, got: {result}");
+        assert!(
+            result.starts_with("2h"),
+            "expected 2h prefix, got: {result}"
+        );
+    }
+
+    #[test]
+    fn loading_text_cycles() {
+        assert_eq!(loading_text(0), "Loading   ");
+        assert_eq!(loading_text(6), "Loading.  ");
+        assert_eq!(loading_text(12), "Loading.. ");
+        assert_eq!(loading_text(18), "Loading...");
     }
 }

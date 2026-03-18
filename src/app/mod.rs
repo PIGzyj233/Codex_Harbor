@@ -9,16 +9,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::{execute, terminal};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use self::events::{Action, AppEvent, Command, parse_command, tab_complete};
+use self::events::{parse_command, tab_complete, Action, AppEvent, Command};
 use self::state::{AppMode, AppState, ConfirmRemoveState, LoginState};
-use crate::accounts::{ProfileRegistry, finalize_added_profile, remove_profile, use_profile};
-use crate::auth::{LoginCancelHandle, LoginConfig, begin_login_session, await_login_result};
+use crate::accounts::{finalize_added_profile, remove_profile, use_profile, ProfileRegistry};
+use crate::auth::{await_login_result, begin_login_session, LoginCancelHandle, LoginConfig};
 use crate::paths::profile_auth_file;
 use crate::ui;
 use crate::usage::fetch_quota;
@@ -30,7 +30,8 @@ pub struct App {
     auth_base_url: Option<String>,
     client_id: Option<String>,
     pending_login_cancel: Option<LoginCancelHandle>,
-    event_rx: Option<mpsc::Receiver<AppEvent>>,
+    login_event_rx: Option<mpsc::Receiver<AppEvent>>,
+    quota_event_rx: Option<mpsc::Receiver<AppEvent>>,
     should_quit: bool,
     launch_requested: bool,
 }
@@ -44,7 +45,8 @@ impl App {
             auth_base_url: None,
             client_id: None,
             pending_login_cancel: None,
-            event_rx: None,
+            login_event_rx: None,
+            quota_event_rx: None,
             should_quit: false,
             launch_requested: false,
         }
@@ -64,7 +66,8 @@ impl App {
             auth_base_url: Some(auth_base_url.into()),
             client_id: Some(client_id.into()),
             pending_login_cancel: None,
-            event_rx: None,
+            login_event_rx: None,
+            quota_event_rx: None,
             should_quit: false,
             launch_requested: false,
         }
@@ -315,10 +318,13 @@ impl App {
                 self.state.status_message = Some(message);
             }
             AppEvent::QuotaLoaded { snapshot } => {
+                self.clear_quota_background_state();
                 self.state.quota_snapshot = Some(snapshot);
                 self.state.quota_error = None;
+                self.state.status_message = Some("Quota refreshed".to_string());
             }
             AppEvent::QuotaFailed { message } => {
+                self.clear_quota_background_state();
                 self.state.quota_snapshot = None;
                 self.state.quota_error = Some(message.clone());
                 self.state.status_message = Some(message);
@@ -345,14 +351,19 @@ impl App {
         if let Some(cancel_handle) = self.pending_login_cancel.take() {
             cancel_handle.cancel();
         }
-        self.event_rx = None;
+        self.login_event_rx = None;
         self.state.mode = AppMode::Main;
         self.state.status_message = Some("Login canceled".to_string());
     }
 
     fn clear_login_background_state(&mut self) {
         self.pending_login_cancel = None;
-        self.event_rx = None;
+        self.login_event_rx = None;
+    }
+
+    fn clear_quota_background_state(&mut self) {
+        self.quota_event_rx = None;
+        self.state.quota_loading = false;
     }
 
     fn switch_selected_profile(&mut self) -> Result<()> {
@@ -360,7 +371,7 @@ impl App {
             Some(id) => id,
             None => {
                 self.state.status_message =
-                Some("No profile selected — use /add to add one".to_string());
+                    Some("No profile selected — use /add to add one".to_string());
                 return Ok(());
             }
         };
@@ -399,27 +410,60 @@ impl App {
     }
 
     fn refresh_quota_for_selected(&mut self) -> Result<()> {
+        if self.state.quota_loading {
+            self.state.status_message = Some("Quota refresh already in progress...".to_string());
+            return Ok(());
+        }
+
         let profile_id = match self.state.selected_profile_id().map(ToOwned::to_owned) {
             Some(id) => id,
             None => {
                 self.state.status_message =
-                Some("No profile selected — use /add to add one".to_string());
+                    Some("No profile selected — use /add to add one".to_string());
                 return Ok(());
             }
         };
         let codex_home = self.codex_home.as_deref().context("missing CODEX_HOME")?;
         let quota_base_url = self
             .quota_base_url
-            .as_deref()
+            .clone()
             .context("missing quota base URL")?;
         let auth = read_profile_auth(codex_home, &profile_id)?;
 
-        match run_async(fetch_quota(&auth, quota_base_url)) {
-            Ok(snapshot) => self.handle_event(AppEvent::QuotaLoaded { snapshot }),
-            Err(error) => self.handle_event(AppEvent::QuotaFailed {
-                message: error.to_string(),
-            }),
-        }
+        self.state.quota_loading = true;
+        self.state.quota_error = None;
+        self.state.status_message = Some("Refreshing quota".to_string());
+
+        let (tx, rx) = mpsc::channel();
+        self.quota_event_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    let _ = tx.send(AppEvent::QuotaFailed {
+                        message: format!("failed to start runtime: {error}"),
+                    });
+                    return;
+                }
+            };
+
+            let event = runtime.block_on(async move {
+                match fetch_quota(&auth, &quota_base_url).await {
+                    Ok(snapshot) => AppEvent::QuotaLoaded { snapshot },
+                    Err(error) => AppEvent::QuotaFailed {
+                        message: error.to_string(),
+                    },
+                }
+            });
+
+            let _ = tx.send(event);
+        });
+
+        Ok(())
     }
 
     fn retry_current_mode(&mut self) -> Result<()> {
@@ -465,7 +509,7 @@ impl App {
         };
 
         let (tx, rx) = mpsc::channel();
-        self.event_rx = Some(rx);
+        self.login_event_rx = Some(rx);
 
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -521,12 +565,9 @@ impl App {
                     .as_ref()
                     .and_then(|t| t.id_token.email.as_deref())
                     .unwrap_or("profile");
-                let profile_id =
-                    crate::accounts::ProfileRegistry::sanitize_profile_id(profile_id);
+                let profile_id = crate::accounts::ProfileRegistry::sanitize_profile_id(profile_id);
 
-                if let Err(error) =
-                    finalize_added_profile(&codex_home, &profile_id, auth).await
-                {
+                if let Err(error) = finalize_added_profile(&codex_home, &profile_id, auth).await {
                     let _ = tx.send(AppEvent::LoginFailed {
                         message: error.to_string(),
                     });
@@ -542,35 +583,42 @@ impl App {
         if !matches!(self.state.mode, AppMode::Login(LoginState::Starting)) {
             return;
         }
-        if self.event_rx.is_some() {
+        if self.login_event_rx.is_some() {
             return;
         }
         self.spawn_login_flow();
     }
 
     fn drain_events(&mut self) -> Result<()> {
-        let Some(rx) = self.event_rx.take() else {
-            return Ok(());
-        };
-        let mut events = Vec::new();
-        let mut disconnected = false;
-        loop {
-            match rx.try_recv() {
-                Ok(event) => events.push(event),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if !disconnected {
-            self.event_rx = Some(rx);
-        }
-        for event in events {
+        let (login_events, login_disconnected) = drain_receiver(&mut self.login_event_rx);
+        let login_had_events = !login_events.is_empty();
+        for event in login_events {
             self.handle_event(event)?;
         }
+        if login_disconnected && !login_had_events && matches!(self.state.mode, AppMode::Login(_)) {
+            self.handle_event(AppEvent::LoginFailed {
+                message: "Login task ended unexpectedly".to_string(),
+            })?;
+        }
+
+        let (quota_events, quota_disconnected) = drain_receiver(&mut self.quota_event_rx);
+        let quota_had_events = !quota_events.is_empty();
+        for event in quota_events {
+            self.handle_event(event)?;
+        }
+        if quota_disconnected && !quota_had_events && self.state.quota_loading {
+            self.handle_event(AppEvent::QuotaFailed {
+                message: "Quota refresh task ended unexpectedly".to_string(),
+            })?;
+        }
+
         Ok(())
+    }
+
+    pub fn tick(&mut self) -> Result<()> {
+        self.state.advance_animation();
+        self.maybe_spawn_login();
+        self.drain_events()
     }
 }
 
@@ -588,6 +636,7 @@ pub fn run_app(mut app: App) -> Result<bool> {
 
 fn run_loop(terminal: &mut TuiTerminal, app: &mut App) -> Result<()> {
     while !app.should_quit() {
+        app.state.advance_animation();
         terminal.draw(|frame| ui::render(frame, &app.state))?;
 
         app.maybe_spawn_login();
@@ -628,8 +677,34 @@ fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
 
 fn read_profile_auth(codex_home: &Path, profile_id: &str) -> Result<crate::auth::AuthDotJson> {
     let path = profile_auth_file(codex_home, profile_id);
-    let bytes = std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes =
+        std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+fn drain_receiver(receiver: &mut Option<mpsc::Receiver<AppEvent>>) -> (Vec<AppEvent>, bool) {
+    let Some(rx) = receiver.take() else {
+        return (Vec::new(), false);
+    };
+
+    let mut events = Vec::new();
+    let mut disconnected = false;
+    loop {
+        match rx.try_recv() {
+            Ok(event) => events.push(event),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                disconnected = true;
+                break;
+            }
+        }
+    }
+
+    if !disconnected {
+        *receiver = Some(rx);
+    }
+
+    (events, disconnected)
 }
 
 fn run_async<F, T>(future: F) -> Result<T>
@@ -752,27 +827,27 @@ mod tests {
     #[test]
     fn login_success_clears_background_receiver() {
         let mut app = App::new(AppState::default());
-        app.event_rx = Some(closed_receiver());
+        app.login_event_rx = Some(closed_receiver());
 
         app.handle_event(AppEvent::LoginSucceeded {
             profile_id: "personal".to_string(),
         })
         .unwrap();
 
-        assert!(app.event_rx.is_none());
+        assert!(app.login_event_rx.is_none());
     }
 
     #[test]
     fn login_failure_clears_background_receiver() {
         let mut app = App::new(AppState::default());
-        app.event_rx = Some(closed_receiver());
+        app.login_event_rx = Some(closed_receiver());
 
         app.handle_event(AppEvent::LoginFailed {
             message: "boom".to_string(),
         })
         .unwrap();
 
-        assert!(app.event_rx.is_none());
+        assert!(app.login_event_rx.is_none());
     }
 
     #[test]
@@ -781,12 +856,53 @@ mod tests {
         app.state.mode = AppMode::Login(LoginState::WaitingForBrowser {
             auth_url: "https://auth.example.com".to_string(),
         });
-        app.event_rx = Some(closed_receiver());
+        app.login_event_rx = Some(closed_receiver());
 
         app.cancel_login();
 
-        assert!(app.event_rx.is_none());
+        assert!(app.login_event_rx.is_none());
         assert!(matches!(app.state.mode, AppMode::Main));
+    }
+
+    #[test]
+    fn quota_success_clears_background_receiver_and_loading_state() {
+        let mut app = App::new(AppState::default());
+        app.quota_event_rx = Some(closed_receiver());
+        app.state.quota_loading = true;
+
+        app.handle_event(AppEvent::QuotaLoaded {
+            snapshot: crate::usage::QuotaSnapshot {
+                primary_used_percent: None,
+                primary_resets_at: None,
+                primary_window_seconds: None,
+                secondary_used_percent: None,
+                secondary_resets_at: None,
+                secondary_window_seconds: None,
+                credits_balance: None,
+                has_credits: None,
+                unlimited: None,
+                plan_type: None,
+            },
+        })
+        .unwrap();
+
+        assert!(app.quota_event_rx.is_none());
+        assert!(!app.state.quota_loading);
+    }
+
+    #[test]
+    fn quota_failure_clears_background_receiver_and_loading_state() {
+        let mut app = App::new(AppState::default());
+        app.quota_event_rx = Some(closed_receiver());
+        app.state.quota_loading = true;
+
+        app.handle_event(AppEvent::QuotaFailed {
+            message: "boom".to_string(),
+        })
+        .unwrap();
+
+        assert!(app.quota_event_rx.is_none());
+        assert!(!app.state.quota_loading);
     }
 
     fn closed_receiver() -> mpsc::Receiver<AppEvent> {

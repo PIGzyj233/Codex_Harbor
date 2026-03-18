@@ -1,6 +1,8 @@
 use base64::Engine;
 use chrono::TimeZone;
 use serde_json::json;
+use std::thread;
+use std::time::Duration;
 use tempfile::tempdir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -39,7 +41,13 @@ fn switching_profiles_updates_target_auth_and_reads_quota() {
             .await;
     });
 
-    let mut app = load_app(temp.path(), &server.uri(), "https://auth.openai.com", "test-client-id").unwrap();
+    let mut app = load_app(
+        temp.path(),
+        &server.uri(),
+        "https://auth.openai.com",
+        "test-client-id",
+    )
+    .unwrap();
     assert!(app.state.select_profile_id("personal"));
 
     app.handle_action(Action::SwitchSelected).unwrap();
@@ -47,6 +55,7 @@ fn switching_profiles_updates_target_auth_and_reads_quota() {
     assert!(auth.contains("personal"));
 
     app.execute_command_str("/quota").unwrap();
+    wait_for_quota_refresh(&mut app);
     assert_eq!(
         app.state
             .quota_snapshot
@@ -77,8 +86,8 @@ fn sample_auth(profile_id: &str) -> AuthDotJson {
 }
 
 fn sample_jwt(profile_id: &str) -> String {
-    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(br#"{"alg":"none","typ":"JWT"}"#);
+    let header =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&json!({
             "email": format!("{profile_id}@example.com"),
@@ -91,4 +100,15 @@ fn sample_jwt(profile_id: &str) -> String {
         .unwrap(),
     );
     format!("{header}.{payload}.sig")
+}
+
+fn wait_for_quota_refresh(app: &mut codex_login_manager::app::App) {
+    for _ in 0..100 {
+        app.tick().unwrap();
+        if !app.state.quota_loading {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("quota refresh did not finish in time");
 }
